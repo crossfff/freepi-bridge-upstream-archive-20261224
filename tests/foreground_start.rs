@@ -6,7 +6,7 @@ fn recorded_pid(dir: &std::path::Path) -> Option<u64> {
     let text = fs::read_to_string(dir.join("state.json")).ok()?;
     let marker = "\"pid\":";
     let start = text.find(marker)? + marker.len();
-    let digits: String = text[start..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    let digits: String = text[start..].chars().take_while(char::is_ascii_digit).collect();
     digits.parse().ok()
 }
 

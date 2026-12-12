@@ -283,7 +283,7 @@ fn replace_exe(new_binary: &Path) -> Result<PathBuf, String> {
     let exe = target_exe()?;
     let name = exe
         .file_name()
-        .and_then(|name| name.to_str())
+        .and_then(std::ffi::OsStr::to_str)
         .unwrap_or("freepi-bridge");
     let staged = exe.with_file_name(format!(".{name}.{}.new", std::process::id()));
     fs::copy(new_binary, &staged).map_err(|err| {
@@ -292,7 +292,11 @@ fn replace_exe(new_binary: &Path) -> Result<PathBuf, String> {
             staged.display()
         )
     })?;
-    fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))
+    let mut perms = fs::metadata(&exe)
+        .map(|meta| meta.permissions())
+        .unwrap_or_else(|_| fs::Permissions::from_mode(0o700));
+    perms.set_mode(perms.mode() | 0o100);
+    fs::set_permissions(&staged, perms)
         .map_err(|err| format!("cannot mark {} executable: {err}", staged.display()))?;
     if let Err(err) = fs::rename(&staged, &exe) {
         let _ = fs::remove_file(&staged);
@@ -355,24 +359,29 @@ pub(crate) async fn install(release: &Release) -> Result<PathBuf, String> {
         }
     }
 
-    let dir = work_dir();
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
+    let asset_name = release.asset.clone();
+    tokio::task::spawn_blocking(move || {
+        let dir = work_dir();
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
 
-    let result = (|| -> Result<PathBuf, String> {
-        let archive = dir.join(&release.asset);
-        fs::write(&archive, &archive_bytes)
-            .map_err(|err| format!("cannot write {}: {err}", archive.display()))?;
-        extract(&archive, &dir)?;
-        let unpacked = dir.join(binary_name());
-        if !unpacked.exists() {
-            return Err(format!("{} contains no {}", release.asset, binary_name()));
-        }
-        replace_exe(&unpacked)
-    })();
+        let result = (|| -> Result<PathBuf, String> {
+            let archive = dir.join(&asset_name);
+            fs::write(&archive, &archive_bytes)
+                .map_err(|err| format!("cannot write {}: {err}", archive.display()))?;
+            extract(&archive, &dir)?;
+            let unpacked = dir.join(binary_name());
+            if !unpacked.exists() {
+                return Err(format!("{} contains no {}", asset_name, binary_name()));
+            }
+            replace_exe(&unpacked)
+        })();
 
-    let _ = fs::remove_dir_all(&dir);
-    result
+        let _ = fs::remove_dir_all(&dir);
+        result
+    })
+    .await
+    .map_err(|err| format!("update task failed: {err}"))?
 }
 
 pub(crate) fn auto_mode() -> AutoUpdate {

@@ -38,7 +38,7 @@ $base = if ($env:FREEPI_BRIDGE_DOWNLOAD_BASE) { $env:FREEPI_BRIDGE_DOWNLOAD_BASE
 $asset = 'freepi-bridge-windows-x86_64.zip'
 $url = if ($Version) { "$base/download/$Version/$asset" } else { "$base/latest/download/$asset" }
 
-function Write-Step([string]$Text) { Write-Host $Text }
+function Show-Step([string]$Text) { Write-Host $Text }
 
 function Add-ToUserPath([string]$Directory) {
   if ($NoPath) { return }
@@ -48,7 +48,7 @@ function Add-ToUserPath([string]$Directory) {
   if ($entries -notcontains $Directory) {
     $updated = (@($entries) + $Directory) -join ';'
     [Environment]::SetEnvironmentVariable('Path', $updated, 'User')
-    Write-Step "added $Directory to the user PATH (open a new shell to pick it up)"
+    Show-Step "added $Directory to the user PATH (open a new shell to pick it up)"
   }
   $env:Path = "$Directory;$env:Path"
 }
@@ -67,44 +67,44 @@ function Remove-FromUserPath([string]$Directory) {
     $entry
   }
   if (-not $removed) {
-    Write-Step "$Directory was not on the user PATH"
+    Show-Step "$Directory was not on the user PATH"
     return
   }
   [Environment]::SetEnvironmentVariable('Path', ($kept -join ';'), 'User')
-  Write-Step "removed $Directory from the user PATH"
+  Show-Step "removed $Directory from the user PATH"
 }
 
 function Remove-Install([string]$StateDir) {
   $binary = Join-Path $Prefix 'freepi-bridge.exe'
   if (Test-Path $binary) {
     # stop the daemon recorded in state.json before its binary disappears
-    try { & $binary stop | Out-Null } catch { }
+    try { & $binary stop | Out-Null } catch { Show-Step "warning: could not stop running daemon: $($_.Exception.Message)" }
   }
 
   if (Test-Path $Prefix) {
     Remove-Item -Recurse -Force $Prefix -ErrorAction SilentlyContinue
     if (Test-Path $Prefix) { throw "could not remove $Prefix" }
-    Write-Step "removed $Prefix"
+    Show-Step "removed $Prefix"
   } else {
-    Write-Step "nothing installed at $Prefix"
+    Show-Step "nothing installed at $Prefix"
   }
 
   Remove-FromUserPath $Prefix
 
   if ($KeepState) {
-    Write-Step "kept $StateDir (-KeepState)"
+    Show-Step "kept $StateDir (-KeepState)"
     return
   }
   if (Test-Path $StateDir) {
     Remove-Item -Recurse -Force $StateDir -ErrorAction SilentlyContinue
     if (Test-Path $StateDir) { throw "could not remove $StateDir" }
-    Write-Step "removed $StateDir"
+    Show-Step "removed $StateDir"
   }
 }
 
 function Get-Release([string]$TempDir) {
   $archive = Join-Path $TempDir $asset
-  Write-Step "downloading $asset ..."
+  Show-Step "downloading $asset ..."
   Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $archive
 
   $expected = $null
@@ -112,12 +112,12 @@ function Get-Release([string]$TempDir) {
     $checksum = (Invoke-WebRequest -UseBasicParsing -Uri "$url.sha256").Content
     $expected = ($checksum -split '\s+')[0].ToLower()
   } catch {
-    Write-Step 'no checksum file published; skipping verification'
+    Show-Step 'no checksum file published; skipping verification'
   }
   if ($expected) {
     $actual = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLower()
     if ($actual -ne $expected) { throw "checksum mismatch for $asset" }
-    Write-Step 'checksum verified'
+    Show-Step 'checksum verified'
   }
 
   Expand-Archive -Path $archive -DestinationPath $TempDir -Force
@@ -130,12 +130,12 @@ function Build-FromSource([string]$TempDir) {
   if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     throw 'cargo not found; install Rust from https://rustup.rs or download a release manually'
   }
-  Write-Step "cloning $repo ..."
+  Show-Step "cloning $repo ..."
   $source = Join-Path $TempDir 'src'
   git clone --depth 1 "https://github.com/$repo.git" $source
   Push-Location $source
   try {
-    Write-Step 'building release binary ...'
+    Show-Step 'building release binary ...'
     cargo build --release --locked
   } finally {
     Pop-Location
@@ -146,7 +146,7 @@ function Build-FromSource([string]$TempDir) {
 if ($Uninstall) {
   $stateDir = if ($env:FREEPI_BRIDGE_DIR) { $env:FREEPI_BRIDGE_DIR } else { Join-Path $env:USERPROFILE '.freepi-bridge' }
   Remove-Install $stateDir
-  Write-Step 'freepi-bridge uninstalled; ~/.free-pi (the official CLI) was left alone'
+  Show-Step 'freepi-bridge uninstalled; ~/.free-pi (the official CLI) was left alone'
   return
 }
 
@@ -160,8 +160,8 @@ try {
     try {
       $binary = Get-Release $temp
     } catch {
-      Write-Step "release install failed: $($_.Exception.Message)"
-      Write-Step 'falling back to a source build'
+      Show-Step "release install failed: $($_.Exception.Message)"
+      Show-Step 'falling back to a source build'
     }
   }
   if (-not $binary) {
@@ -170,7 +170,7 @@ try {
 
   $destination = Join-Path $Prefix 'freepi-bridge.exe'
   Copy-Item -Path $binary -Destination $destination -Force
-  Write-Step "installed $destination"
+  Show-Step "installed $destination"
   Add-ToUserPath $Prefix
   & $destination --version
   & $destination config --init

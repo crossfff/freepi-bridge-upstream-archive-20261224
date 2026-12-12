@@ -372,7 +372,7 @@ async fn cmd_start(flags: Flags) -> i32 {
         }
     };
     let me = std::process::id();
-    let tracked = read_state().filter(|state| pid_alive(state.pid));
+    let tracked = read_state().filter(|state| state.pid != me && pid_alive(state.pid));
     if let Some(state) = &tracked {
         if state.host == host && state.port == port {
             println!(
@@ -416,12 +416,22 @@ async fn spawn_detached(exe: &Path, host: &str, port: u16) -> i32 {
         clear_state();
     }
 
-    if let Err(err) = fs::create_dir_all(state_dir()) {
-        eprintln!("cannot create {}: {err}", state_dir().display());
-        return 1;
-    }
-    let log = match fs::OpenOptions::new().create(true).append(true).open(log_path()) {
-        Ok(file) => file,
+    let log = match tokio::task::spawn_blocking(|| {
+        fs::create_dir_all(state_dir())
+            .map_err(|err| format!("cannot create {}: {err}", state_dir().display()))?;
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path())
+            .map_err(|err| format!("cannot open {}: {err}", log_path().display()))
+    })
+    .await
+    {
+        Ok(Ok(file)) => file,
+        Ok(Err(msg)) => {
+            eprintln!("{msg}");
+            return 1;
+        }
         Err(err) => {
             eprintln!("cannot open {}: {err}", log_path().display());
             return 1;
@@ -1388,9 +1398,11 @@ mod tests {
 
     #[test]
     fn jwt_expiry_reads_real_claims() {
-        // {"exp":1801899478} base64url
-        let token = "h.eyJleHAiOjE4MDE4OTk0Nzh9.sig";
-        assert_eq!(jwt_expiry(token), Some(1_801_899_478));
+        use base64::Engine as _;
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"exp":1801899478}"#);
+        let token = format!("h.{payload}.sig");
+        assert_eq!(jwt_expiry(&token), Some(1_801_899_478));
         assert_eq!(jwt_expiry("not-a-jwt"), None);
     }
 

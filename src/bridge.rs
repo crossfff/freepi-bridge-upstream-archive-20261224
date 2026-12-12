@@ -631,6 +631,290 @@ fn streaming_response(
         .expect("response")
 }
 
+async fn handle_chat_completions(
+    state: Arc<State>,
+    req: Request<Incoming>,
+) -> Result<Response<ResBody>, BoxError> {
+    let Some(token) = state.token_for(&req) else {
+        return Ok(json_error(
+            StatusCode::UNAUTHORIZED,
+            "Missing FreePi token. Set FREEPI_TOKEN, or run `npx free-pi-cli@latest` once to sign in.",
+            "auth_error",
+        ));
+    };
+    let content_type = header_str(&req, "content-type")
+        .unwrap_or("application/json")
+        .to_string();
+    let session = header_str(&req, "x-session-id")
+        .map(str::to_string)
+        .unwrap_or_else(|| state.session.clone());
+    let (version, _) = state.meta(Some(&token)).await;
+    let body = match collect_limited(req.into_body(), MAX_REQUEST_BODY).await {
+        Ok(body) => body,
+        Err(LimitedError::TooLarge) => {
+            return Ok(json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body is larger than 16 MB; downscale or remove images and retry",
+                "invalid_request",
+            ))
+        }
+        Err(LimitedError::Inner(err)) => return Err(Box::new(err)),
+    };
+
+    let permit = match state.gate.as_ref() {
+        None => None,
+        Some(gate) => match tokio::time::timeout(state.queue_wait, gate.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => Some(permit),
+            _ => {
+                return Ok(json_error_retry(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "another request is still using this FreePi account; the bridge waited and gave up",
+                    "rate_limit",
+                    5,
+                ))
+            }
+        },
+    };
+
+    let send = |body: &Bytes| {
+        state
+            .http
+            .post(format!("{}/v1/chat/completions", state.cfg.base_url))
+            .bearer_auth(&token)
+            .header(header::CONTENT_TYPE, content_type.as_str())
+            .header("x-client-version", version.as_str())
+            .header("x-session-id", session.as_str())
+            .header("x-turn-id", uuid::Uuid::new_v4().to_string())
+            .body(body.clone())
+            .send()
+    };
+
+    let mut body = body;
+    let mut upstream = send_timed(send(&body), UPSTREAM_HEADER_TIMEOUT).await?;
+
+    if upstream.status() == StatusCode::FORBIDDEN && state.cfg.auto_ad {
+        let (status, headers, bytes) = read_upstream(upstream).await?;
+        if !String::from_utf8_lossy(&bytes).contains("ads_required") {
+            return Ok(buffered_response(status, &headers, bytes));
+        }
+        let context = ad_context(&body);
+        state
+            .report_ad_throttled(
+                &token,
+                &session,
+                Duration::from_secs(10),
+                "user_message",
+                context.as_deref(),
+            )
+            .await;
+        upstream = send_timed(send(&body), UPSTREAM_HEADER_TIMEOUT).await?;
+    }
+
+    if matches!(
+        upstream.status(),
+        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE
+    ) {
+        let (status, headers, bytes) = read_upstream(upstream).await?;
+        let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+        if !(text.contains("upstream_error") || text.contains("overloaded")) {
+            return Ok(buffered_response(status, &headers, bytes));
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        upstream = send_timed(send(&body), UPSTREAM_HEADER_TIMEOUT).await?;
+    }
+
+    let mut answered_as: Option<String> = None;
+
+    if upstream.status() == StatusCode::CONFLICT {
+        match handle_conflict(&state, &token, &session, &mut body, upstream, &send).await? {
+            ConflictOutcome::Upstream {
+                response,
+                answered_as: rewritten,
+            } => {
+                upstream = response;
+                answered_as = rewritten;
+            }
+            ConflictOutcome::Early(response) => {
+                return Ok(response);
+            }
+            ConflictOutcome::Stream(response) => {
+                return Ok(streaming_response(response, permit));
+            }
+        }
+    }
+
+    if let Some(wanted) = answered_as {
+        let json = upstream
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("application/json"));
+        if upstream.status().is_success() && json {
+            let (status, headers, bytes) = read_upstream(upstream).await?;
+            return Ok(buffered_response(
+                status,
+                &headers,
+                with_response_model(bytes, &wanted),
+            ));
+        }
+    }
+
+    Ok(streaming_response(upstream, permit))
+}
+
+enum ConflictOutcome {
+    Upstream {
+        response: reqwest::Response,
+        answered_as: Option<String>,
+    },
+    Early(Response<ResBody>),
+    Stream(reqwest::Response),
+}
+
+async fn handle_conflict<F, Fut>(
+    state: &State,
+    token: &str,
+    session: &str,
+    body: &mut Bytes,
+    upstream: reqwest::Response,
+    send: &F,
+) -> Result<ConflictOutcome, BoxError>
+where
+    F: Fn(&Bytes) -> Fut,
+    Fut: std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
+{
+    let (status, headers, bytes) = read_upstream(upstream).await?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+
+    if text.contains("concurrent_session") {
+        if !state.reset_session(token).await {
+            return Ok(ConflictOutcome::Early(buffered_response(status, &headers, bytes)));
+        }
+        return Ok(ConflictOutcome::Upstream {
+            response: send_timed(send(body), UPSTREAM_HEADER_TIMEOUT).await?,
+            answered_as: None,
+        });
+    }
+
+    if !text.contains("model_at_capacity") {
+        return Ok(ConflictOutcome::Early(buffered_response(status, &headers, bytes)));
+    }
+
+    let wanted = request_model(body).unwrap_or_default();
+    let mut last = (status, headers, bytes);
+
+    if state.cfg.auto_ad {
+        let context = ad_context(body);
+        state
+            .report_ad_throttled(
+                token,
+                session,
+                Duration::from_secs(10),
+                "user_message",
+                context.as_deref(),
+            )
+            .await;
+        let response = send_timed(send(body), UPSTREAM_HEADER_TIMEOUT).await?;
+        if response.status() != StatusCode::CONFLICT {
+            return Ok(ConflictOutcome::Stream(response));
+        }
+        last = read_upstream(response).await?;
+    }
+
+    let (status, headers, bytes) = last;
+    let target = state.default_model(token).await.unwrap_or_default();
+    let still_full = String::from_utf8_lossy(&bytes).contains("model_at_capacity");
+    let next = if still_full && wanted != target && !target.is_empty() {
+        with_model(body, &target)
+    } else {
+        None
+    };
+    let Some(next) = next else {
+        return Ok(ConflictOutcome::Early(buffered_response(status, &headers, bytes)));
+    };
+    *body = next;
+    Ok(ConflictOutcome::Upstream {
+        response: send_timed(send(body), UPSTREAM_HEADER_TIMEOUT).await?,
+        answered_as: Some(wanted),
+    })
+}
+
+async fn handle_ads_next(
+    state: &State,
+    req: &Request<Incoming>,
+    query: Option<&str>,
+) -> Result<Response<ResBody>, BoxError> {
+    let Some(token) = state.token_for(req) else {
+        return Ok(json_error(
+            StatusCode::UNAUTHORIZED,
+            "Missing FreePi token.",
+            "auth_error",
+        ));
+    };
+    let slot = query_param(query, "slot").unwrap_or_else(|| "inline".to_string());
+    if slot != "inline" && slot != "banner" {
+        return Ok(json_error(
+            StatusCode::BAD_REQUEST,
+            "Unknown ad slot",
+            "bad_request",
+        ));
+    }
+    let (version, _) = state.meta(Some(&token)).await;
+    let timezone = env_nonempty("TZ").unwrap_or_else(|| "UTC".to_string());
+
+    let upstream = state
+        .http
+        .get(format!("{}/ads/next?slot={slot}", state.cfg.base_url))
+        .bearer_auth(&token)
+        .header("x-session-id", &state.session)
+        .header("x-turn-id", uuid::Uuid::new_v4().to_string())
+        .header("x-client-version", version)
+        .header("x-client-os", std::env::consts::OS)
+        .header("x-client-arch", std::env::consts::ARCH)
+        .header("x-client-timezone", timezone)
+        .header("x-client-locale", "en-US")
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await?;
+    passthrough(upstream).await
+}
+
+async fn handle_ads_impression(
+    state: &State,
+    req: Request<Incoming>,
+) -> Result<Response<ResBody>, BoxError> {
+    let Some(token) = state.token_for(&req) else {
+        return Ok(json_error(
+            StatusCode::UNAUTHORIZED,
+            "Missing FreePi token.",
+            "auth_error",
+        ));
+    };
+    let body = match collect_limited(req.into_body(), MAX_REQUEST_BODY).await {
+        Ok(body) => body,
+        Err(LimitedError::TooLarge) => {
+            return Ok(json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body is larger than 16 MB",
+                "invalid_request",
+            ))
+        }
+        Err(LimitedError::Inner(err)) => return Err(Box::new(err)),
+    };
+
+    let upstream = state
+        .http
+        .post(format!("{}/ads/impression", state.cfg.base_url))
+        .bearer_auth(&token)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-session-id", &state.session)
+        .timeout(Duration::from_secs(5))
+        .body(body)
+        .send()
+        .await?;
+    passthrough(upstream).await
+}
+
 async fn route(state: Arc<State>, req: Request<Incoming>) -> Result<Response<ResBody>, BoxError> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -678,218 +962,15 @@ async fn route(state: Arc<State>, req: Request<Incoming>) -> Result<Response<Res
     }
 
     if method == Method::POST && (path == "/v1/chat/completions" || path == "/chat/completions") {
-        let Some(token) = state.token_for(&req) else {
-            return Ok(json_error(
-                StatusCode::UNAUTHORIZED,
-                "Missing FreePi token. Set FREEPI_TOKEN, or run `npx free-pi-cli@latest` once to sign in.",
-                "auth_error",
-            ));
-        };
-        let content_type = header_str(&req, "content-type").unwrap_or("application/json").to_string();
-        let session = header_str(&req, "x-session-id")
-            .map(str::to_string)
-            .unwrap_or_else(|| state.session.clone());
-        let (version, _) = state.meta(Some(&token)).await;
-        let body = match collect_limited(req.into_body(), MAX_REQUEST_BODY).await {
-            Ok(body) => body,
-            Err(LimitedError::TooLarge) => {
-                return Ok(json_error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "request body is larger than 16 MB; downscale or remove images and retry",
-                    "invalid_request",
-                ))
-            }
-            Err(LimitedError::Inner(err)) => return Err(Box::new(err)),
-        };
-
-        let permit = match state.gate.as_ref() {
-            None => None,
-            Some(gate) => match tokio::time::timeout(state.queue_wait, gate.clone().acquire_owned()).await {
-                Ok(Ok(permit)) => Some(permit),
-                _ => {
-                    return Ok(json_error_retry(
-                        StatusCode::TOO_MANY_REQUESTS,
-                        "another request is still using this FreePi account; the bridge waited and gave up",
-                        "rate_limit",
-                        5,
-                    ))
-                }
-            },
-        };
-
-        let send = |body: &Bytes| {
-            state
-                .http
-                .post(format!("{}/v1/chat/completions", state.cfg.base_url))
-                .bearer_auth(&token)
-                .header(header::CONTENT_TYPE, content_type.as_str())
-                .header("x-client-version", version.as_str())
-                .header("x-session-id", session.as_str())
-                .header("x-turn-id", uuid::Uuid::new_v4().to_string())
-                .body(body.clone())
-                .send()
-        };
-
-        let mut body = body;
-        let mut upstream = send_timed(send(&body), UPSTREAM_HEADER_TIMEOUT).await?;
-
-        if upstream.status() == StatusCode::FORBIDDEN && state.cfg.auto_ad {
-            let (status, headers, bytes) = read_upstream(upstream).await?;
-            if !String::from_utf8_lossy(&bytes).contains("ads_required") {
-                return Ok(buffered_response(status, &headers, bytes));
-            }
-            let context = ad_context(&body);
-            state
-                .report_ad_throttled(
-                    &token,
-                    &session,
-                    Duration::from_secs(10),
-                    "user_message",
-                    context.as_deref(),
-                )
-                .await;
-            upstream = send_timed(send(&body), UPSTREAM_HEADER_TIMEOUT).await?;
-        }
-
-        if matches!(
-            upstream.status(),
-            StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE
-        ) {
-            let (status, headers, bytes) = read_upstream(upstream).await?;
-            let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
-            if !(text.contains("upstream_error") || text.contains("overloaded")) {
-                return Ok(buffered_response(status, &headers, bytes));
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            upstream = send_timed(send(&body), UPSTREAM_HEADER_TIMEOUT).await?;
-        }
-
-        let mut answered_as: Option<String> = None;
-
-        if upstream.status() == StatusCode::CONFLICT {
-            let (status, headers, bytes) = read_upstream(upstream).await?;
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-
-            if text.contains("concurrent_session") {
-                if !state.reset_session(&token).await {
-                    return Ok(buffered_response(status, &headers, bytes));
-                }
-                upstream = send_timed(send(&body), UPSTREAM_HEADER_TIMEOUT).await?;
-            } else if text.contains("model_at_capacity") {
-                let wanted = request_model(&body).unwrap_or_default();
-                let mut last = (status, headers, bytes);
-
-                if state.cfg.auto_ad {
-                    let context = ad_context(&body);
-                    state
-                        .report_ad_throttled(
-                            &token,
-                            &session,
-                            Duration::from_secs(10),
-                            "user_message",
-                            context.as_deref(),
-                        )
-                        .await;
-                    let response = send_timed(send(&body), UPSTREAM_HEADER_TIMEOUT).await?;
-                    if response.status() != StatusCode::CONFLICT {
-                        return Ok(streaming_response(response, permit));
-                    }
-                    last = read_upstream(response).await?;
-                }
-
-                let (status, headers, bytes) = last;
-                let target = state.default_model(&token).await.unwrap_or_default();
-                let still_full = String::from_utf8_lossy(&bytes).contains("model_at_capacity");
-                let next = if still_full && wanted != target && !target.is_empty() {
-                    with_model(&body, &target)
-                } else {
-                    None
-                };
-                let Some(next) = next else {
-                    return Ok(buffered_response(status, &headers, bytes));
-                };
-                answered_as = Some(wanted);
-                body = next;
-                upstream = send_timed(send(&body), UPSTREAM_HEADER_TIMEOUT).await?;
-            } else {
-                return Ok(buffered_response(status, &headers, bytes));
-            }
-        }
-
-        if let Some(wanted) = answered_as {
-            let json = upstream
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value.starts_with("application/json"));
-            if upstream.status().is_success() && json {
-                let (status, headers, bytes) = read_upstream(upstream).await?;
-                return Ok(buffered_response(
-                    status,
-                    &headers,
-                    with_response_model(bytes, &wanted),
-                ));
-            }
-        }
-
-        return Ok(streaming_response(upstream, permit));
+        return handle_chat_completions(state, req).await;
     }
 
     if method == Method::GET && path == "/ads/next" {
-        let Some(token) = state.token_for(&req) else {
-            return Ok(json_error(StatusCode::UNAUTHORIZED, "Missing FreePi token.", "auth_error"));
-        };
-        let slot = query_param(query.as_deref(), "slot").unwrap_or_else(|| "inline".to_string());
-        if slot != "inline" && slot != "banner" {
-            return Ok(json_error(StatusCode::BAD_REQUEST, "Unknown ad slot", "bad_request"));
-        }
-        let (version, _) = state.meta(Some(&token)).await;
-        let timezone = env_nonempty("TZ").unwrap_or_else(|| "UTC".to_string());
-
-        let upstream = state
-            .http
-            .get(format!("{}/ads/next?slot={slot}", state.cfg.base_url))
-            .bearer_auth(&token)
-            .header("x-session-id", &state.session)
-            .header("x-turn-id", uuid::Uuid::new_v4().to_string())
-            .header("x-client-version", version)
-            .header("x-client-os", std::env::consts::OS)
-            .header("x-client-arch", std::env::consts::ARCH)
-            .header("x-client-timezone", timezone)
-            .header("x-client-locale", "en-US")
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await?;
-        return passthrough(upstream).await;
+        return handle_ads_next(&state, &req, query.as_deref()).await;
     }
 
     if method == Method::POST && path == "/ads/impression" {
-        let Some(token) = state.token_for(&req) else {
-            return Ok(json_error(StatusCode::UNAUTHORIZED, "Missing FreePi token.", "auth_error"));
-        };
-        let body = match collect_limited(req.into_body(), MAX_REQUEST_BODY).await {
-            Ok(body) => body,
-            Err(LimitedError::TooLarge) => {
-                return Ok(json_error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "request body is larger than 16 MB",
-                    "invalid_request",
-                ))
-            }
-            Err(LimitedError::Inner(err)) => return Err(Box::new(err)),
-        };
-
-        let upstream = state
-            .http
-            .post(format!("{}/ads/impression", state.cfg.base_url))
-            .bearer_auth(&token)
-            .header(header::CONTENT_TYPE, "application/json")
-            .header("x-session-id", &state.session)
-            .timeout(Duration::from_secs(5))
-            .body(body)
-            .send()
-            .await?;
-        return passthrough(upstream).await;
+        return handle_ads_impression(&state, req).await;
     }
 
     Ok(json_error(

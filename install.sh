@@ -44,7 +44,10 @@ in_source_tree() {
   [ -f Cargo.toml ] && [ -d src ] && grep -q 'name = "freepi-bridge"' Cargo.toml 2>/dev/null
 }
 
-have() { command -v "$1" >/dev/null 2>&1; }
+have() {
+  cmd="$1"
+  command -v "$cmd" >/dev/null 2>&1
+}
 
 build_from_source() {
   dir="$1"

@@ -1,4 +1,3 @@
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -6,7 +5,7 @@ use std::process::{Command, Stdio};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::state::home_dir;
 #[cfg(windows)]
-use crate::state::{read_state, terminate_recorded};
+use crate::state::{read_state, state_dir, terminate_recorded};
 #[cfg(target_os = "macos")]
 use crate::state::log_path;
 
@@ -48,6 +47,7 @@ fn exe_path() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|err| format!("cannot locate the executable: {err}"))
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn daemon_command(exe: &Path, host: &str, port: u16, insecure: bool) -> String {
     let flag = if insecure { " --insecure" } else { "" };
     format!("\"{}\" start --bind {host} --port {port}{flag}", exe.display())
@@ -137,12 +137,35 @@ pub(crate) fn plist(exe: &Path, host: &str, port: u16, insecure: bool) -> String
 }
 
 #[cfg(windows)]
-pub(crate) fn task_command(exe: &Path, host: &str, port: u16, insecure: bool) -> String {
+fn vbs_path() -> PathBuf {
+    state_dir().join("autostart.vbs")
+}
+
+#[cfg(windows)]
+fn vbs_escape(text: &str) -> String {
+    text.replace('"', "\"\"")
+}
+
+#[cfg(windows)]
+pub(crate) fn vbs_script(exe: &Path, host: &str, port: u16, insecure: bool) -> String {
     let flag = if insecure { " --insecure" } else { "" };
-    format!(
-        "cmd /c set FREEPI_BRIDGE_NO_AUTO_UPDATE=1&& set FREEPI_BRIDGE_AUTOSTART=1&& \"{}\" start --bg --bind {host} --port {port}{flag}",
+    let cmd = format!(
+        "\"{}\" start --bg --bind {host} --port {port}{flag}",
         exe.display()
+    );
+    format!(
+        "Set shell = CreateObject(\"WScript.Shell\")\r\n\
+         Set env = shell.Environment(\"PROCESS\")\r\n\
+         env(\"FREEPI_BRIDGE_NO_AUTO_UPDATE\") = \"1\"\r\n\
+         env(\"FREEPI_BRIDGE_AUTOSTART\") = \"1\"\r\n\
+         shell.Run \"{}\", 0, False\r\n",
+        vbs_escape(&cmd)
     )
+}
+
+#[cfg(windows)]
+pub(crate) fn task_command(script: &Path) -> String {
+    format!("wscript.exe \"{}\"", script.display())
 }
 
 #[cfg(windows)]
@@ -250,8 +273,15 @@ pub(crate) fn enable(host: &str, port: u16, insecure: bool) -> Result<String, St
 
     #[cfg(windows)]
     {
+        let script = vbs_path();
+        if let Some(parent) = script.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
+        }
+        fs::write(&script, vbs_script(&exe, host, port, insecure))
+            .map_err(|err| format!("cannot write {}: {err}", script.display()))?;
         let _ = run("schtasks", &["/Delete", "/TN", TASK, "/F"]);
-        run(
+        if let Err(err) = run(
             "schtasks",
             &[
                 "/Create",
@@ -262,12 +292,16 @@ pub(crate) fn enable(host: &str, port: u16, insecure: bool) -> Result<String, St
                 "/RL",
                 "LIMITED",
                 "/TR",
-                &task_command(&exe, host, port, insecure),
+                &task_command(&script),
                 "/F",
             ],
-        )?;
+        ) {
+            let _ = fs::remove_file(&script);
+            return Err(err);
+        }
         if !quiet("schtasks", &["/Run", "/TN", TASK]) {
             let _ = run("schtasks", &["/Delete", "/TN", TASK, "/F"]);
+            let _ = fs::remove_file(&script);
             return Err("the task was created but could not start; removed it".to_string());
         }
         Ok("enabled at login (scheduled task freepi-bridge)".to_string())
@@ -307,6 +341,10 @@ pub(crate) fn disable() -> Result<String, String> {
         let _ = run("schtasks", &["/End", "/TN", TASK]);
         if installed() {
             run("schtasks", &["/Delete", "/TN", TASK, "/F"])?;
+        }
+        let script = vbs_path();
+        if script.exists() {
+            let _ = fs::remove_file(&script);
         }
         Ok("autostart disabled".to_string())
     }
@@ -393,11 +431,22 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn task_command_quotes_the_executable() {
-        let command = task_command(Path::new(r"C:\Users\u\freepi-bridge.exe"), "127.0.0.1", 8787, false);
+    fn vbs_script_hides_window_and_sets_autostart_env() {
+        let script = vbs_script(Path::new(r"C:\Users\u\freepi-bridge.exe"), "127.0.0.1", 8787, false);
+        assert!(script.contains("env(\"FREEPI_BRIDGE_NO_AUTO_UPDATE\") = \"1\""));
+        assert!(script.contains("env(\"FREEPI_BRIDGE_AUTOSTART\") = \"1\""));
+        assert!(script.contains(
+            r#"shell.Run """C:\Users\u\freepi-bridge.exe"" start --bg --bind 127.0.0.1 --port 8787", 0, False"#
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn task_command_quotes_the_script() {
+        let command = task_command(Path::new(r"C:\Users\u\.freepi-bridge\autostart.vbs"));
         assert_eq!(
             command,
-            r#"cmd /c set FREEPI_BRIDGE_NO_AUTO_UPDATE=1&& set FREEPI_BRIDGE_AUTOSTART=1&& "C:\Users\u\freepi-bridge.exe" start --bg --bind 127.0.0.1 --port 8787"#
+            r#"wscript.exe "C:\Users\u\.freepi-bridge\autostart.vbs""#
         );
     }
 }

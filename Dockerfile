@@ -7,7 +7,10 @@ RUN cargo build --release --locked
 
 FROM debian:bookworm-slim
 
-RUN useradd -m -u 1001 bridge
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -m -u 1001 bridge
 COPY --from=build /src/target/release/freepi-bridge /usr/local/bin/freepi-bridge
 USER bridge
 
