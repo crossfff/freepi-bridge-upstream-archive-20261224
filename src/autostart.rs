@@ -1,8 +1,12 @@
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::state::home_dir;
+#[cfg(windows)]
+use crate::state::{clear_state, force_kill, pid_alive, read_state, terminate};
 #[cfg(target_os = "macos")]
 use crate::state::log_path;
 
@@ -136,9 +140,36 @@ pub(crate) fn plist(exe: &Path, host: &str, port: u16, insecure: bool) -> String
 pub(crate) fn task_command(exe: &Path, host: &str, port: u16, insecure: bool) -> String {
     let flag = if insecure { " --insecure" } else { "" };
     format!(
-        "cmd /c set FREEPI_BRIDGE_NO_AUTO_UPDATE=1&& \"{}\" start --bind {host} --port {port}{flag}",
+        "cmd /c set FREEPI_BRIDGE_NO_AUTO_UPDATE=1&& set FREEPI_BRIDGE_AUTOSTART=1&& \"{}\" start --bg --bind {host} --port {port}{flag}",
         exe.display()
     )
+}
+
+#[cfg(windows)]
+fn stop_recorded_daemon() {
+    let Some(state) = read_state() else {
+        return;
+    };
+    if !pid_alive(state.pid) {
+        clear_state();
+        return;
+    }
+    terminate(state.pid);
+    for _ in 0..50 {
+        if !pid_alive(state.pid) {
+            clear_state();
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    force_kill(state.pid);
+    for _ in 0..20 {
+        if !pid_alive(state.pid) {
+            clear_state();
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }
 
 pub(crate) fn installed() -> bool {
@@ -292,6 +323,7 @@ pub(crate) fn disable() -> Result<String, String> {
     }
     #[cfg(windows)]
     {
+        stop_recorded_daemon();
         let _ = run("schtasks", &["/End", "/TN", TASK]);
         if installed() {
             run("schtasks", &["/Delete", "/TN", TASK, "/F"])?;
@@ -322,6 +354,7 @@ pub(crate) fn restart_service() -> bool {
         if !installed() {
             return false;
         }
+        stop_recorded_daemon();
         let _ = quiet("schtasks", &["/End", "/TN", TASK]);
         quiet("schtasks", &["/Run", "/TN", TASK])
     }
@@ -382,6 +415,9 @@ mod tests {
     #[test]
     fn task_command_quotes_the_executable() {
         let command = task_command(Path::new(r"C:\Users\u\freepi-bridge.exe"), "127.0.0.1", 8787, false);
-        assert_eq!(command, r#""C:\Users\u\freepi-bridge.exe" start --bind 127.0.0.1 --port 8787"#);
+        assert_eq!(
+            command,
+            r#"cmd /c set FREEPI_BRIDGE_NO_AUTO_UPDATE=1&& set FREEPI_BRIDGE_AUTOSTART=1&& "C:\Users\u\freepi-bridge.exe" start --bg --bind 127.0.0.1 --port 8787"#
+        );
     }
 }

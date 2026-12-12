@@ -390,7 +390,7 @@ async fn cmd_start(flags: Flags) -> i32 {
 }
 
 async fn spawn_detached(exe: &Path, host: &str, port: u16) -> i32 {
-    if autostart::active() {
+    if autostart::active() && std::env::var_os("FREEPI_BRIDGE_AUTOSTART").is_none() {
         eprintln!("the autostart service owns the bridge; use \"freepi-bridge restart\"");
         return 1;
     }
@@ -435,9 +435,9 @@ async fn spawn_detached(exe: &Path, host: &str, port: u16) -> i32 {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
 
     let child = match command.spawn() {
