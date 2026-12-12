@@ -348,7 +348,11 @@ pub(crate) async fn install(release: &Release) -> Result<PathBuf, String> {
                 ));
             }
         }
-        None => eprintln!("warning: {} publishes no checksum", url),
+        None => {
+            return Err(format!(
+                "no checksum published for {url}; refusing to install an unverified binary"
+            ))
+        }
     }
 
     let dir = work_dir();
@@ -386,7 +390,7 @@ fn parse_auto_mode(value: Option<&str>) -> AutoUpdate {
         "" | "on" | "1" | "true" | "yes" | "apply" => AutoUpdate::Apply,
         "off" | "0" | "false" | "no" => AutoUpdate::Off,
         "notify" | "check" => AutoUpdate::Notify,
-        _ => AutoUpdate::Apply,
+        _ => AutoUpdate::Notify,
     }
 }
 
@@ -572,6 +576,49 @@ mod tests {
         assert_eq!(parse_auto_mode(Some("off")), AutoUpdate::Off);
         assert_eq!(parse_auto_mode(Some("0")), AutoUpdate::Off);
         assert_eq!(parse_auto_mode(Some("notify")), AutoUpdate::Notify);
-        assert_eq!(parse_auto_mode(Some("of")), AutoUpdate::Apply);
+        assert_eq!(parse_auto_mode(Some("of")), AutoUpdate::Notify);
+        assert_eq!(parse_auto_mode(Some("garbage")), AutoUpdate::Notify);
+    }
+
+    #[tokio::test]
+    async fn install_refuses_a_release_without_checksum() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    continue;
+                };
+                let mut buffer = [0u8; 4096];
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                let (status, body) = if request.contains(".sha256") {
+                    ("404 Not Found", Vec::new())
+                } else {
+                    ("200 OK", b"archive-bytes".to_vec())
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        std::env::set_var(
+            "FREEPI_BRIDGE_DOWNLOAD_BASE",
+            format!("http://127.0.0.1:{port}"),
+        );
+        let release = Release {
+            tag: "v0.0.0-test".to_string(),
+            version: "0.0.0-test".to_string(),
+            asset: platform_asset().unwrap(),
+        };
+        let result = install(&release).await;
+        std::env::remove_var("FREEPI_BRIDGE_DOWNLOAD_BASE");
+        let err = result.expect_err("a missing checksum must fail the install");
+        assert!(err.contains("refusing"), "{err}");
     }
 }

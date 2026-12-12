@@ -2,6 +2,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -64,14 +65,30 @@ pub(crate) fn clear_state() {
 
 #[cfg(unix)]
 pub(crate) fn pid_alive(pid: u32) -> bool {
-    Command::new("kill")
+    let alive = Command::new("kill")
         .arg("-0")
         .arg(pid.to_string())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
         .map(|status| status.success())
-        .unwrap_or(false)
+        .unwrap_or(false);
+    if !alive {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+        if let Some(close) = stat.rfind(')') {
+            if stat[close + 1..].trim_start().starts_with('Z') {
+                return false;
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(exe) = fs::read_link(format!("/proc/{pid}/exe")) {
+        return exe.to_string_lossy().contains("freepi-bridge");
+    }
+    true
 }
 
 #[cfg(windows)]
@@ -85,12 +102,22 @@ pub(crate) fn pid_alive(pid: u32) -> bool {
     if !output.status.success() {
         return false;
     }
+    tasklist_matches(&String::from_utf8_lossy(&output.stdout), pid)
+}
+
+#[cfg(any(windows, test))]
+fn tasklist_matches(output: &str, pid: u32) -> bool {
     let expected = pid.to_string();
-    String::from_utf8_lossy(&output.stdout).lines().any(|line| {
-        line.split(',')
-            .nth(1)
-            .map(|field| field.trim().trim_matches('"') == expected)
-            .unwrap_or(false)
+    output.lines().any(|line| {
+        let mut fields = line.split(',');
+        let image = fields
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .trim_matches('"')
+            .to_ascii_lowercase();
+        let field_pid = fields.next().unwrap_or_default().trim().trim_matches('"');
+        image.contains("freepi-bridge") && field_pid == expected
     })
 }
 
@@ -132,6 +159,45 @@ pub(crate) fn force_kill(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
+pub(crate) fn terminate_recorded(pid: u32) -> bool {
+    if !pid_alive(pid) {
+        clear_state();
+        return true;
+    }
+    terminate(pid);
+    for _ in 0..50 {
+        if !pid_alive(pid) {
+            clear_state();
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    force_kill(pid);
+    for _ in 0..20 {
+        if !pid_alive(pid) {
+            clear_state();
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
 pub(crate) fn is_loopback(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tasklist_match_requires_the_bridge_image() {
+        let window = "\"freepi-bridge.exe\",\"4242\",\"Console\",\"1\",\"8,192 K\"";
+        assert!(tasklist_matches(window, 4242));
+        assert!(!tasklist_matches(window, 99));
+        let other = "\"chrome.exe\",\"4242\",\"Console\",\"1\",\"8,192 K\"";
+        assert!(!tasklist_matches(other, 4242), "a recycled pid on another program is not the daemon");
+        assert!(!tasklist_matches("INFO: No tasks are running", 4242));
+    }
 }

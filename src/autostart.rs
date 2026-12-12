@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::state::home_dir;
 #[cfg(windows)]
-use crate::state::{clear_state, force_kill, pid_alive, read_state, terminate};
+use crate::state::{read_state, terminate_recorded};
 #[cfg(target_os = "macos")]
 use crate::state::log_path;
 
@@ -147,28 +147,8 @@ pub(crate) fn task_command(exe: &Path, host: &str, port: u16, insecure: bool) ->
 
 #[cfg(windows)]
 fn stop_recorded_daemon() {
-    let Some(state) = read_state() else {
-        return;
-    };
-    if !pid_alive(state.pid) {
-        clear_state();
-        return;
-    }
-    terminate(state.pid);
-    for _ in 0..50 {
-        if !pid_alive(state.pid) {
-            clear_state();
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    force_kill(state.pid);
-    for _ in 0..20 {
-        if !pid_alive(state.pid) {
-            clear_state();
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+    if let Some(state) = read_state() {
+        terminate_recorded(state.pid);
     }
 }
 

@@ -96,6 +96,12 @@ pub(crate) fn set(key: &str, value: &str) -> Result<(), String> {
     let out = rewrite(&text, key, value);
     let temp = path.with_extension("env.tmp");
     fs::write(&temp, out).map_err(|err| format!("cannot write {}: {err}", temp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))
+            .map_err(|err| format!("cannot secure {}: {err}", temp.display()))?;
+    }
     fs::rename(&temp, &path).map_err(|err| {
         let _ = fs::remove_file(&temp);
         format!("cannot replace {}: {err}", path.display())
@@ -126,12 +132,20 @@ fn rewrite(text: &str, key: &str, value: &str) -> String {
 }
 
 pub(crate) fn flag(key: &str) -> bool {
-    let Some(raw) = crate::state::env_nonempty(key) else {
-        return true;
-    };
-    !matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "0" | "false" | "off" | "no"
+    flag_value(crate::state::env_nonempty(key).as_deref())
+}
+
+pub(crate) fn flag_or_default_on(key: &str) -> bool {
+    match crate::state::env_nonempty(key) {
+        None => true,
+        Some(raw) => flag_value(Some(&raw)),
+    }
+}
+
+fn flag_value(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|value| value.trim().to_ascii_lowercase()).as_deref(),
+        Some("on" | "1" | "true" | "yes")
     )
 }
 
@@ -397,6 +411,35 @@ mod tests {
             }
             assert!(validate(key, "maybe").is_err());
         }
+    }
+
+    #[test]
+    fn unknown_flag_values_read_as_off() {
+        assert!(!flag_value(None));
+        assert!(!flag_value(Some("")));
+        assert!(!flag_value(Some("maybe")));
+        assert!(!flag_value(Some("off")));
+        assert!(!flag_value(Some("garbage")));
+        assert!(flag_value(Some("on")));
+        assert!(flag_value(Some(" 1 ")));
+        assert!(flag_value(Some("YES")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn set_keeps_the_config_file_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("freepi-bridge-config-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        std::env::set_var("FREEPI_BRIDGE_DIR", &dir);
+        let result = set("FREEPI_TOKEN", "eyJtest");
+        let mode = fs::metadata(config_path()).map(|meta| meta.permissions().mode() & 0o777);
+        std::env::remove_var("FREEPI_BRIDGE_DIR");
+        let _ = fs::remove_dir_all(&dir);
+        result.expect("the token is written");
+        assert_eq!(mode.expect("config metadata"), 0o600);
     }
 
     #[test]

@@ -158,13 +158,13 @@ after editing.
 | `FREEPI_AD_REFRESH_SECS` | `600` | seconds between reports (min 30) |
 | `FREEPI_MAX_INFLIGHT` | `1` | completions sent upstream at once; `0` removes the gate |
 | `FREEPI_QUEUE_WAIT_SECS` | `30` | how long a second request waits for the slot before answering `429` |
-| `FREEPI_AUTO_UPDATE` | `on` | `on` installs a newer release and restarts the daemon, `off` never checks, `notify` only prints. At runtime a typo falls back to `on`; `config --set` rejects typos instead. Most commands (not `--health`, `--token`, `--version`, `help`, `update`) check GitHub at most once a minute (ETag + 60 s cache); read-only commands (`status`, `models`, `usage`, `ads`, `token`, `config`, `logs`, `autostart`, `stop`, `doctor`) only notify. All three autostart backends set `FREEPI_BRIDGE_NO_AUTO_UPDATE=1` so the daemon never replaces itself mid-flight |
+| `FREEPI_AUTO_UPDATE` | `on` | `on` installs a newer release and restarts the daemon, `off` never checks, `notify` only prints. At runtime an unrecognised value only notifies; `config --set` rejects typos instead. Most commands (not `--health`, `--token`, `--version`, `help`, `update`) check GitHub at most once a minute (ETag + 60 s cache); read-only commands (`status`, `models`, `usage`, `ads`, `token`, `config`, `logs`, `autostart`, `stop`, `doctor`) only notify. All three autostart backends set `FREEPI_BRIDGE_NO_AUTO_UPDATE=1` so the daemon never replaces itself mid-flight |
 | `FREEPI_BRIDGE_DIR` | `~/.freepi-bridge` | state and log directory |
 
 Every boolean setting (`FREEPI_AUTO_AD`, `FREEPI_BRIDGE_INSECURE`, `FREEPI_AUTO_UPDATE`)
 speaks the same words: `on`/`off`, plus `true`/`false`, `yes`/`no` and `1`/`0` for
 compatibility. `config --set` rejects anything else; at runtime an unrecognised
-value leaves the feature on.
+value turns the feature off, except auto-update, which falls back to notify only.
 | `FREEPI_CREDENTIALS` | `~/.free-pi/agent/credentials.json` | token file the bridge reads |
 | `FREEPI_BASE_URL` | `https://api.freepi.ai` | upstream API base; point it at a mirror or a test server |
 | `FREEPI_BRIDGE_DOWNLOAD_BASE` | unset | mirror for release downloads in `update` |
@@ -210,6 +210,8 @@ freepi-bridge update         # latest release; --check to only look
 freepi-bridge autostart --enable   # at login and after reboot
 ```
 
+`update` verifies the release SHA-256 and refuses a release that publishes none.
+
 | | Linux / macOS | Windows |
 | --- | --- | --- |
 | Uninstall | `freepi-bridge stop`<br>`rm ~/.local/bin/freepi-bridge`<br>`rm -rf ~/.freepi-bridge` | `.\install.ps1 -Uninstall` (add `-KeepState` to keep logs/config) |
@@ -235,6 +237,8 @@ Installed with `--system` or `PREFIX`? Delete the binary from there instead.
 | `context_ceiling` | the conversation is past the model's context limit; compact the session or start a new one |
 | `daily_cap`, `rolling_cap`, `global_cap` | free credits or the shared daily budget is spent; wait for the refill or retry after `Retry-After` |
 | `upgrade_required` | upstream raised its minimum client version; the bridge follows `/client-version`, so restart it (`freepi-bridge restart`) and retry |
+| `413` request too large | the bridge rejects bodies over 16 MB before sending; downscale or remove images from the context |
+| `502 upstream_error` (overloaded) | the free model is busy upstream; the bridge retries once automatically, and a second failure passes through, so wait a minute and retry from the client |
 | anything else | `freepi-bridge doctor`, then `freepi-bridge logs` |
 
 ## Endpoints

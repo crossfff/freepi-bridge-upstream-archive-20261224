@@ -159,13 +159,18 @@ Atur variabel lewat environment atau `~/.freepi-bridge/config.env`
 | `FREEPI_AD_REFRESH_SECS` | `600` | jeda antar laporan dalam detik (min 30) |
 | `FREEPI_MAX_INFLIGHT` | `1` | completion yang dikirim ke upstream sekaligus; `0` mematikan gate |
 | `FREEPI_QUEUE_WAIT_SECS` | `30` | berapa lama request kedua menunggu slot sebelum dijawab `429` |
-| `FREEPI_AUTO_UPDATE` | tidak diatur | `start --bg` dan `restart` memeriksa paling banyak sekali sehari: tidak diatur = cetak pemberitahuan, `1` = pasang rilisnya, `0` = tidak pernah memeriksa. Daemon yang sedang berjalan tidak pernah memeriksa sendiri |
+| `FREEPI_AUTO_UPDATE` | `on` | `on` memasang rilis baru dan me-restart daemon, `off` tidak pernah memeriksa, `notify` hanya mencetak pemberitahuan. Nilai tidak dikenal di runtime hanya mencetak pemberitahuan; `config --set` menolaknya. Perintah hanya-baca (`status`, `models`, `usage`, `ads`, `token`, `config`, `logs`, `autostart`, `stop`, `doctor`) hanya memberi pemberitahuan. Ketiga backend autostart menyetel `FREEPI_BRIDGE_NO_AUTO_UPDATE=1` agar daemon tidak mengganti dirinya sendiri di tengah jalan |
 | `FREEPI_BRIDGE_DIR` | `~/.freepi-bridge` | direktori state dan log |
 | `FREEPI_CREDENTIALS` | `~/.free-pi/agent/credentials.json` | file token yang dibaca bridge |
 | `FREEPI_BASE_URL` | `https://api.freepi.ai` | base URL upstream; arahkan ke mirror atau server uji |
 | `FREEPI_BRIDGE_DOWNLOAD_BASE` | tidak diatur | mirror unduhan rilis untuk `update` |
 | `FREEPI_BRIDGE_INSECURE` | tidak diatur | `1` sama dengan `--insecure`, untuk platform yang tidak bisa mengoper flag |
 | `TZ` | `UTC` | zona waktu yang dikirim pada request iklan |
+
+Setiap pengaturan boolean (`FREEPI_AUTO_AD`, `FREEPI_BRIDGE_INSECURE`, `FREEPI_AUTO_UPDATE`)
+memakai kata yang sama: `on`/`off`, ditambah `true`/`false`, `yes`/`no` dan `1`/`0` untuk
+kompatibilitas. `config --set` menolak nilai lain; di runtime nilai yang tidak dikenal
+mematikan fitur, kecuali auto-update yang kembali ke notify saja.
 
 FreePi melayani satu completion per akun pada satu waktu. Bridge karena itu
 memegang slotnya dan membiarkan request kedua menunggu, bukan langsung gagal,
@@ -199,6 +204,8 @@ berhenti pada bind non-loopback tanpa key. Pemetaan `8787:7860` dipakai karena
 freepi-bridge update         # rilis terbaru; --check hanya untuk mengecek
 ```
 
+`update` memverifikasi SHA-256 rilis dan menolak rilis yang tidak menerbitkannya.
+
 | | Linux / macOS | Windows |
 | --- | --- | --- |
 | Uninstall | `freepi-bridge stop`<br>`rm ~/.local/bin/freepi-bridge`<br>`rm -rf ~/.freepi-bridge` | `.\install.ps1 -Uninstall` (tambah `-KeepState` untuk menyimpan log/config) |
@@ -224,6 +231,8 @@ Diinstal dengan `--system` atau `PREFIX`? Hapus binary dari lokasi tersebut.
 | `context_ceiling` | percakapan melewati batas konteks model; ringkas sesi atau mulai sesi baru |
 | `daily_cap`, `rolling_cap`, `global_cap` | kredit gratis atau anggaran harian bersama habis; tunggu refill atau ulangi setelah `Retry-After` |
 | `upgrade_required` | upstream menaikkan versi klien minimum; bridge mengikuti `/client-version`, jadi restart (`freepi-bridge restart`) lalu ulangi |
+| `413` request terlalu besar | bridge menolak body di atas 16 MB sebelum mengirim; kecilkan atau hapus gambar dari konteks |
+| `502 upstream_error` (overloaded) | model gratis sedang sibuk di upstream; bridge mengulang sekali otomatis, dan kegagalan kedua diteruskan, jadi tunggu semenit lalu coba lagi dari client |
 | lainnya | jalankan `freepi-bridge doctor`, lalu `freepi-bridge logs` |
 
 ## Endpoint

@@ -19,6 +19,8 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type ResBody = BoxBody<Bytes, BoxError>;
 
 const META_TTL: Duration = Duration::from_secs(60);
+const MAX_REQUEST_BODY: usize = 16 * 1024 * 1024;
+const UPSTREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(180);
 const AD_CONTEXT_CHARS: usize = 1000;
 const AD_CONTEXT_BYTES: usize = 4096;
 // only sent when /client-version fails, so it must stay at or above the upstream min
@@ -48,6 +50,7 @@ pub(crate) struct State {
     meta: Mutex<Option<Meta>>,
     session: String,
     ad: Mutex<Option<Instant>>,
+    ad_try: Mutex<Option<Instant>>,
     gate: Option<Arc<Semaphore>>,
     queue_wait: Duration,
 }
@@ -203,7 +206,8 @@ impl State {
     }
 
     async fn meta(&self, token: Option<&str>) -> (String, Vec<Value>) {
-        if let Some(cached) = self.meta.lock().await.as_ref() {
+        let mut guard = self.meta.lock().await;
+        if let Some(cached) = guard.as_ref() {
             if Instant::now() < cached.expires {
                 return (cached.version.clone(), cached.models.clone());
             }
@@ -259,7 +263,7 @@ impl State {
                                 .map(str::to_string)
                         });
 
-                    *self.meta.lock().await = Some(Meta {
+                    *guard = Some(Meta {
                         expires: Instant::now() + META_TTL,
                         version: version.clone(),
                         default_model,
@@ -270,7 +274,7 @@ impl State {
             }
         }
 
-        if let Some(cached) = self.meta.lock().await.as_ref() {
+        if let Some(cached) = guard.as_ref() {
             return (cached.version.clone(), cached.models.clone());
         }
         (FALLBACK_VERSION.to_string(), Vec::new())
@@ -367,12 +371,24 @@ impl State {
         trigger: &str,
         context: Option<&str>,
     ) -> bool {
-        let mut last = self.ad.lock().await;
-        if last.is_some_and(|at| at.elapsed() < min_gap) {
-            return true;
+        {
+            let last_ok = self.ad.lock().await;
+            if last_ok.is_some_and(|at| at.elapsed() < min_gap) {
+                return true;
+            }
         }
-        *last = Some(Instant::now());
-        self.report_ad(token, session, trigger, context).await
+        {
+            let mut last_try = self.ad_try.lock().await;
+            if last_try.is_some_and(|at| at.elapsed() < min_gap) {
+                return false;
+            }
+            *last_try = Some(Instant::now());
+        }
+        let reported = self.report_ad(token, session, trigger, context).await;
+        if reported {
+            *self.ad.lock().await = Some(Instant::now());
+        }
+        reported
     }
 
     async fn reset_session(&self, token: &str) -> bool {
@@ -527,6 +543,42 @@ async fn read_upstream(
     Ok((status, headers, bytes))
 }
 
+#[derive(Debug)]
+enum LimitedError<E> {
+    TooLarge,
+    Inner(E),
+}
+
+async fn collect_limited<B>(mut body: B, max: usize) -> Result<Bytes, LimitedError<B::Error>>
+where
+    B: http_body::Body<Data = Bytes> + Unpin,
+{
+    let mut out = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(LimitedError::Inner)?;
+        if let Ok(data) = frame.into_data() {
+            if out.len() + data.len() > max {
+                return Err(LimitedError::TooLarge);
+            }
+            out.extend_from_slice(&data);
+        }
+    }
+    Ok(Bytes::from(out))
+}
+
+async fn send_timed<F>(send: F, timeout: Duration) -> Result<reqwest::Response, BoxError>
+where
+    F: std::future::Future<Output = reqwest::Result<reqwest::Response>>,
+{
+    match tokio::time::timeout(timeout, send).await {
+        Ok(result) => Ok(result?),
+        Err(_) => Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "upstream timed out waiting for response headers",
+        ))),
+    }
+}
+
 fn buffered_response(status: StatusCode, headers: &reqwest::header::HeaderMap, bytes: Bytes) -> Response<ResBody> {
     let (content_type, retry_after) = response_headers(headers);
     let mut builder = Response::builder().status(status);
@@ -638,7 +690,17 @@ async fn route(state: Arc<State>, req: Request<Incoming>) -> Result<Response<Res
             .map(str::to_string)
             .unwrap_or_else(|| state.session.clone());
         let (version, _) = state.meta(Some(&token)).await;
-        let body = req.into_body().collect().await?.to_bytes();
+        let body = match collect_limited(req.into_body(), MAX_REQUEST_BODY).await {
+            Ok(body) => body,
+            Err(LimitedError::TooLarge) => {
+                return Ok(json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body is larger than 16 MB; downscale or remove images and retry",
+                    "invalid_request",
+                ))
+            }
+            Err(LimitedError::Inner(err)) => return Err(Box::new(err)),
+        };
 
         let permit = match state.gate.as_ref() {
             None => None,
@@ -669,7 +731,7 @@ async fn route(state: Arc<State>, req: Request<Incoming>) -> Result<Response<Res
         };
 
         let mut body = body;
-        let mut upstream = send(&body).await?;
+        let mut upstream = send_timed(send(&body), UPSTREAM_HEADER_TIMEOUT).await?;
 
         if upstream.status() == StatusCode::FORBIDDEN && state.cfg.auto_ad {
             let (status, headers, bytes) = read_upstream(upstream).await?;
@@ -686,7 +748,20 @@ async fn route(state: Arc<State>, req: Request<Incoming>) -> Result<Response<Res
                     context.as_deref(),
                 )
                 .await;
-            upstream = send(&body).await?;
+            upstream = send_timed(send(&body), UPSTREAM_HEADER_TIMEOUT).await?;
+        }
+
+        if matches!(
+            upstream.status(),
+            StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE
+        ) {
+            let (status, headers, bytes) = read_upstream(upstream).await?;
+            let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+            if !(text.contains("upstream_error") || text.contains("overloaded")) {
+                return Ok(buffered_response(status, &headers, bytes));
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            upstream = send_timed(send(&body), UPSTREAM_HEADER_TIMEOUT).await?;
         }
 
         let mut answered_as: Option<String> = None;
@@ -699,7 +774,7 @@ async fn route(state: Arc<State>, req: Request<Incoming>) -> Result<Response<Res
                 if !state.reset_session(&token).await {
                     return Ok(buffered_response(status, &headers, bytes));
                 }
-                upstream = send(&body).await?;
+                upstream = send_timed(send(&body), UPSTREAM_HEADER_TIMEOUT).await?;
             } else if text.contains("model_at_capacity") {
                 let wanted = request_model(&body).unwrap_or_default();
                 let mut last = (status, headers, bytes);
@@ -715,7 +790,7 @@ async fn route(state: Arc<State>, req: Request<Incoming>) -> Result<Response<Res
                             context.as_deref(),
                         )
                         .await;
-                    let response = send(&body).await?;
+                    let response = send_timed(send(&body), UPSTREAM_HEADER_TIMEOUT).await?;
                     if response.status() != StatusCode::CONFLICT {
                         return Ok(streaming_response(response, permit));
                     }
@@ -735,7 +810,7 @@ async fn route(state: Arc<State>, req: Request<Incoming>) -> Result<Response<Res
                 };
                 answered_as = Some(wanted);
                 body = next;
-                upstream = send(&body).await?;
+                upstream = send_timed(send(&body), UPSTREAM_HEADER_TIMEOUT).await?;
             } else {
                 return Ok(buffered_response(status, &headers, bytes));
             }
@@ -792,7 +867,17 @@ async fn route(state: Arc<State>, req: Request<Incoming>) -> Result<Response<Res
         let Some(token) = state.token_for(&req) else {
             return Ok(json_error(StatusCode::UNAUTHORIZED, "Missing FreePi token.", "auth_error"));
         };
-        let body = req.into_body().collect().await?.to_bytes();
+        let body = match collect_limited(req.into_body(), MAX_REQUEST_BODY).await {
+            Ok(body) => body,
+            Err(LimitedError::TooLarge) => {
+                return Ok(json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body is larger than 16 MB",
+                    "invalid_request",
+                ))
+            }
+            Err(LimitedError::Inner(err)) => return Err(Box::new(err)),
+        };
 
         let upstream = state
             .http
@@ -840,7 +925,7 @@ pub(crate) fn build_state() -> State {
         token: env_nonempty("FREEPI_TOKEN"),
         bridge_key: env_nonempty("BRIDGE_API_KEY"),
         credentials: credentials_path(),
-        auto_ad: crate::config::flag("FREEPI_AUTO_AD"),
+        auto_ad: crate::config::flag_or_default_on("FREEPI_AUTO_AD"),
         ad_refresh: env_nonempty("FREEPI_AD_REFRESH_SECS")
             .and_then(|value| value.parse::<u64>().ok())
             .filter(|secs| *secs >= 30)
@@ -862,6 +947,7 @@ pub(crate) fn build_state() -> State {
         meta: Mutex::new(None),
         session: uuid::Uuid::new_v4().to_string(),
         ad: Mutex::new(None),
+        ad_try: Mutex::new(None),
         gate: (inflight > 0).then(|| Arc::new(Semaphore::new(inflight))),
         queue_wait: env_nonempty("FREEPI_QUEUE_WAIT_SECS")
             .and_then(|value| value.parse::<u64>().ok())
@@ -937,6 +1023,8 @@ mod tests {
         gate: std::sync::atomic::AtomicBool,
         sessions_full: std::sync::atomic::AtomicBool,
         capacity: std::sync::atomic::AtomicBool,
+        overloaded_once: std::sync::atomic::AtomicBool,
+        ads_down: std::sync::atomic::AtomicBool,
     }
 
     async fn mock_upstream(state: Arc<Captured>, addr: SocketAddr) {
@@ -990,7 +1078,13 @@ mod tests {
                                 let blocked = state.sessions_full.load(std::sync::atomic::Ordering::SeqCst);
                                 let capped = state.capacity.load(std::sync::atomic::Ordering::SeqCst)
                                     && String::from_utf8_lossy(&body).contains("\"mock-a\"");
-                                if blocked {
+                                if state.overloaded_once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                                    json_error(
+                                        StatusCode::BAD_GATEWAY,
+                                        "The free model is overloaded right now",
+                                        "upstream_error",
+                                    )
+                                } else if blocked {
                                     json_error(
                                         StatusCode::CONFLICT,
                                         "concurrent_session",
@@ -1015,13 +1109,23 @@ mod tests {
                                     json_ok(&json!({ "choices": [{ "message": { "role": "assistant", "content": "pong" } }] }))
                                 }
                             }
-                            "/ads/next" => json_ok(&json!({
-                                "ad_id": "ad-1",
-                                "click_token": "tok-1",
-                                "creative": { "headline": "Mock ad", "body": "Body", "cta": "Open" },
-                                "click_url": "https://example.com/click",
-                                "imp_url": "https://example.com/imp",
-                            })),
+                            "/ads/next" => {
+                                if state.ads_down.load(std::sync::atomic::Ordering::SeqCst) {
+                                    json_error(
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        "ads down",
+                                        "upstream_error",
+                                    )
+                                } else {
+                                    json_ok(&json!({
+                                        "ad_id": "ad-1",
+                                        "click_token": "tok-1",
+                                        "creative": { "headline": "Mock ad", "body": "Body", "cta": "Open" },
+                                        "click_url": "https://example.com/click",
+                                        "imp_url": "https://example.com/imp",
+                                    }))
+                                }
+                            }
                             "/session/reset" => {
                                 state
                                     .sessions_full
@@ -1078,6 +1182,7 @@ mod tests {
             meta: Mutex::new(None),
             session: "session-fixed".to_string(),
             ad: Mutex::new(None),
+            ad_try: Mutex::new(None),
             gate: Some(Arc::new(Semaphore::new(1))),
             queue_wait,
         });
@@ -1457,5 +1562,82 @@ mod tests {
             completions[1].contains("\"mock-b\""),
             "retry asks for the server's default model"
         );
+    }
+
+    #[tokio::test]
+    async fn overloaded_upstream_is_retried_once() {
+        let (base, captured) = spawn_bridge().await;
+        captured
+            .overloaded_once
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let client = test_client();
+
+        let chat = client
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth("bridge-secret")
+            .json(&json!({ "model": "mock-a", "messages": [] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chat.status(), 200, "the retry after an overloaded answer succeeds");
+        let payload: Value = chat.json().await.unwrap();
+        assert_eq!(payload["choices"][0]["message"]["content"], "pong");
+
+        let requests = captured.requests.lock().unwrap();
+        assert_eq!(
+            requests.iter().filter(|request| request.0 == "/v1/chat/completions").count(),
+            2,
+            "one overloaded answer, one retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_ad_report_does_not_throttle_the_next_attempt() {
+        let (_, captured, state) =
+            spawn_bridge_state(Some("bridge-secret"), false, Duration::from_secs(30)).await;
+        let gap = Duration::from_millis(30);
+        captured.ads_down.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            !state
+                .report_ad_throttled("eyJ-upstream", "session-fixed", gap, "test", None)
+                .await,
+            "a down ad endpoint reports failure"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        captured.ads_down.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            state
+                .report_ad_throttled("eyJ-upstream", "session-fixed", gap, "test", None)
+                .await,
+            "the next attempt after the gap is not throttled by the failure"
+        );
+        assert!(
+            state
+                .report_ad_throttled("eyJ-upstream", "session-fixed", gap, "test", None)
+                .await,
+            "a recent success throttles"
+        );
+        let requests = captured.requests.lock().unwrap();
+        assert_eq!(
+            requests.iter().filter(|request| request.0 == "/ads/next").count(),
+            2,
+            "the throttled call does not reach upstream"
+        );
+    }
+
+    #[tokio::test]
+    async fn collect_limited_enforces_the_cap() {
+        let too_big = collect_limited(Full::new(Bytes::from_static(b"12345")), 4).await;
+        assert!(matches!(too_big, Err(LimitedError::TooLarge)));
+        let fits = collect_limited(Full::new(Bytes::from_static(b"12345")), 5)
+            .await
+            .expect("body at the cap fits");
+        assert_eq!(fits, Bytes::from_static(b"12345"));
+    }
+
+    #[tokio::test]
+    async fn send_timed_gives_up_waiting_for_headers() {
+        let pending = std::future::pending::<reqwest::Result<reqwest::Response>>();
+        assert!(send_timed(pending, Duration::from_millis(10)).await.is_err());
     }
 }

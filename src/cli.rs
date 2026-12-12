@@ -12,8 +12,8 @@ use crate::autostart;
 use crate::bridge::{build_state, serve};
 use crate::config;
 use crate::state::{
-    clear_state, force_kill, home_dir, is_loopback, log_path, pid_alive, read_state, state_dir,
-    terminate, write_state, DEFAULT_PORT, SPACE_PORT,
+    clear_state, home_dir, is_loopback, log_path, pid_alive, read_state, state_dir,
+    terminate_recorded, write_state, DEFAULT_PORT, SPACE_PORT,
 };
 use crate::update;
 
@@ -373,7 +373,17 @@ async fn cmd_start(flags: Flags) -> i32 {
     };
     let me = std::process::id();
     let tracked = read_state().filter(|state| pid_alive(state.pid));
-    if tracked.is_none() || flags.bind.is_some() || flags.port.is_some() {
+    if let Some(state) = &tracked {
+        if state.host == host && state.port == port {
+            println!(
+                "already running (pid {}) at {}/v1",
+                state.pid,
+                host_url(&state.host, state.port)
+            );
+            return 0;
+        }
+    }
+    if tracked.is_none() {
         let _ = write_state(me, &host, port);
     }
     let result = serve(Arc::new(build_state()), addr).await;
@@ -470,23 +480,13 @@ fn stop_daemon() -> i32 {
         println!("not running");
         return 0;
     }
-    terminate(state.pid);
-    for _ in 0..50 {
-        if !pid_alive(state.pid) {
-            clear_state();
-            println!("stopped (pid {})", state.pid);
-            return 0;
-        }
-        std::thread::sleep(Duration::from_millis(100));
+    if terminate_recorded(state.pid) {
+        println!("stopped (pid {})", state.pid);
+        0
+    } else {
+        eprintln!("pid {} survived force kill", state.pid);
+        1
     }
-    force_kill(state.pid);
-    clear_state();
-    if pid_alive(state.pid) {
-        eprintln!("pid {} survived SIGKILL", state.pid);
-        return 1;
-    }
-    println!("stopped (pid {})", state.pid);
-    0
 }
 
 async fn cmd_status(flags: Flags) -> i32 {
@@ -932,6 +932,11 @@ fn cmd_logs(flags: Flags) -> i32 {
     let mut offset = contents.len() as u64;
     loop {
         std::thread::sleep(Duration::from_millis(500));
+        if let Ok(meta) = file.metadata() {
+            if offset > meta.len() {
+                offset = 0;
+            }
+        }
         if file.seek(SeekFrom::Start(offset)).is_err() {
             return 1;
         }
