@@ -289,6 +289,24 @@ impl State {
             .and_then(|meta| meta.default_model.clone())
     }
 
+    async fn refresh_meta_if_stale(&self, token: &str, stale: &str) -> Option<String> {
+        {
+            let mut guard = self.meta.lock().await;
+            match guard.as_ref().map(|cached| cached.version.clone()) {
+                Some(version) if version != stale => return Some(version),
+                Some(_) => *guard = None,
+                None => {}
+            }
+        }
+        let _ = self.meta(Some(token)).await;
+        self.meta
+            .lock()
+            .await
+            .as_ref()
+            .map(|meta| meta.version.clone())
+            .filter(|version| version != stale)
+    }
+
     async fn report_ad(&self, token: &str, session: &str, trigger: &str, context: Option<&str>) -> bool {
         let (version, _) = self.meta(Some(token)).await;
         let timezone = env_nonempty("TZ").unwrap_or_else(|| "UTC".to_string());
@@ -691,6 +709,27 @@ async fn handle_chat_completions(
 
     let mut body = body;
     let mut upstream = send_timed(send(&body), UPSTREAM_HEADER_TIMEOUT).await?;
+
+    if upstream.status() == StatusCode::UPGRADE_REQUIRED {
+        let (status, headers, bytes) = read_upstream(upstream).await?;
+        if !String::from_utf8_lossy(&bytes).contains("upgrade_required") {
+            return Ok(buffered_response(status, &headers, bytes));
+        }
+        let Some(fresh_version) = state.refresh_meta_if_stale(&token, &version).await else {
+            return Ok(buffered_response(status, &headers, bytes));
+        };
+        let retry = state
+            .http
+            .post(format!("{}/v1/chat/completions", state.cfg.base_url))
+            .bearer_auth(&token)
+            .header(header::CONTENT_TYPE, content_type.as_str())
+            .header("x-client-version", fresh_version.as_str())
+            .header("x-session-id", session.as_str())
+            .header("x-turn-id", uuid::Uuid::new_v4().to_string())
+            .body(body.clone())
+            .send();
+        upstream = send_timed(retry, UPSTREAM_HEADER_TIMEOUT).await?;
+    }
 
     if upstream.status() == StatusCode::FORBIDDEN && state.cfg.auto_ad {
         let (status, headers, bytes) = read_upstream(upstream).await?;
@@ -1106,6 +1145,8 @@ mod tests {
         capacity: std::sync::atomic::AtomicBool,
         overloaded_once: std::sync::atomic::AtomicBool,
         ads_down: std::sync::atomic::AtomicBool,
+        upgrade_once: std::sync::atomic::AtomicBool,
+        new_version: std::sync::atomic::AtomicBool,
     }
 
     async fn mock_upstream(state: Arc<Captured>, addr: SocketAddr) {
@@ -1144,7 +1185,11 @@ mod tests {
                         let response = match path.as_str() {
                             "/client-version" => json_ok(&json!({
                                 "min": "0.6.19",
-                                "latest": "0.6.25",
+                                "latest": if state.new_version.load(std::sync::atomic::Ordering::SeqCst) {
+                                    "0.6.45"
+                                } else {
+                                    "0.6.25"
+                                },
                                 "default_model": "mock-b",
                                 "models": [{ "id": "mock-a" }, { "id": "mock-b" }],
                             })),
@@ -1159,7 +1204,14 @@ mod tests {
                                 let blocked = state.sessions_full.load(std::sync::atomic::Ordering::SeqCst);
                                 let capped = state.capacity.load(std::sync::atomic::Ordering::SeqCst)
                                     && String::from_utf8_lossy(&body).contains("\"mock-a\"");
-                                if state.overloaded_once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                                if state.upgrade_once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                                    state.new_version.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    json_error(
+                                        StatusCode::UPGRADE_REQUIRED,
+                                        "upgrade_required: unofficial client version",
+                                        "upgrade_required",
+                                    )
+                                } else if state.overloaded_once.swap(false, std::sync::atomic::Ordering::SeqCst) {
                                     json_error(
                                         StatusCode::BAD_GATEWAY,
                                         "The free model is overloaded right now",
@@ -1380,6 +1432,34 @@ mod tests {
         assert_eq!(chat_call.2, "0.6.25");
         assert_eq!(chat_call.3, "session-fixed");
         assert!(!chat_call.4.is_empty(), "completion must carry x-turn-id");
+    }
+
+    #[tokio::test]
+    async fn upgrade_required_refreshes_client_version_and_retries_once() {
+        let (base, captured) = spawn_bridge().await;
+        captured
+            .upgrade_once
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let client = test_client();
+
+        let chat = client
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth("bridge-secret")
+            .json(&json!({ "model": "mock-a", "messages": [] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chat.status(), 200);
+        let body: Value = chat.json().await.unwrap();
+        assert_eq!(body["choices"][0]["message"]["content"], "pong");
+
+        let requests = captured.requests.lock().unwrap();
+        let versions: Vec<&str> = requests
+            .iter()
+            .filter(|(path, _, _, _, _)| path == "/v1/chat/completions")
+            .map(|(_, _, version, _, _)| version.as_str())
+            .collect();
+        assert_eq!(versions, vec!["0.6.25", "0.6.45"]);
     }
 
     #[tokio::test]

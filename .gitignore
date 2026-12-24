@@ -1,3 +1,17 @@
 target/
 .env
+.env.*
+!.env.example
 *.log
+*.bak
+*.bak.*
+*.bak-*
+tokens.json
+tokens.json.*
+notify-state.json
+pending-notify.txt
+.rotate.lock
+__pycache__/
+*.pyc
+data/*
+!data/.gitkeep

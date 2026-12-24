@@ -12,6 +12,37 @@ A single Rust binary, no runtime and no extra services.
 
 </div>
 
+## Debian 12 / Linux one-command deploy from this fork
+
+This repository can be cloned directly onto a Debian 12 host and installed with one command.
+Runtime secrets stay on the server: they are prompted for hidden or supplied through files,
+written with mode `0600`, and ignored by Git.
+
+```bash
+sudo apt-get update && sudo apt-get install -y git
+sudo git clone https://github.com/crossfff/freepi-bridge.git /opt/freepi-bridge
+cd /opt/freepi-bridge
+sudo bash deploy/debian12/install.sh
+```
+
+If Docker is not installed yet, run `sudo bash deploy/debian12/install-docker.sh` first.
+On a fresh clone the installer prompts for a FreePi CLI JWT (input hidden), generates a random
+`BRIDGE_API_KEY` when needed, creates the private multi-account pool, builds the container,
+waits for health and enables a systemd timer. No credentials are printed or committed.
+
+Then point any OpenAI-compatible client at the **local bridge**, not directly at FreePi:
+
+- Base URL: `http://127.0.0.1:8787/v1` (or the `PORT` in `/opt/freepi-bridge/.env`)
+- API key: the generated `BRIDGE_API_KEY` in `/opt/freepi-bridge/.env`
+- Model: `particle`, `deepseek-v4.1-flash`, or any id returned by the local `/v1/models`
+
+```bash
+sudo sed -n 's/^BRIDGE_API_KEY=//p' /opt/freepi-bridge/.env   # reveal only on your own terminal
+```
+
+See [DEPLOY_DEBIAN12.md](DEPLOY_DEBIAN12.md) for unattended token provisioning, multi-account
+rotation, verification, updates, rollback and troubleshooting. The upstream binary documentation follows.
+
 Language: English | [Indonesia](README.id.md)
 
 FreePi's API only accepts its own client and needs an ad impression before free
@@ -258,3 +289,57 @@ MSRV is Rust 1.89. CI runs on stable and 1.89.
 ## License
 
 GPL-3.0-only. See [LICENSE](LICENSE).
+
+## Fork additions for Linux operations
+
+The Rust bridge remains version `v0.2.6`, with a focused HTTP 426 compatibility
+retry added to `src/bridge.rs` (it refreshes the client version and retries once).
+This fork also adds an external multi-account JWT failover supervisor and
+self-contained Debian 12 deployment files.
+
+- `rotate_freepi.py`: Python 3.11+ standard-library supervisor. Uses
+  `remaining_usd_today` as the quota authority (bonus credits stay spendable even
+  when the daily credits counter reads zero), retries transient upstream errors,
+  recreates only through `docker compose` with return-code checks, and commits
+  the pool only after local health verification. Failed recreates roll back to
+  the previous `.env`/container; state writes are atomic and serialized by a lock.
+- `deploy/debian12/install.sh`: clone-time initializer plus installer. Existing
+  `.env`, `tokens.json`, `data/`, notifications and logs are preserved on upgrade.
+- `deploy/debian12/bootstrap_runtime.py`: creates mode-`0600` `.env` and
+  `tokens.json` without echoing secrets. Supports hidden prompt, single-token
+  file, multi-token pool JSON, or environment variables for automation.
+- `deploy/debian12/systemd/`: real split `freepi-rotate.service` and `.timer`.
+- `Dockerfile` / `docker-compose.yml`: bookworm build/runtime, noninteractive
+  tzdata install, bounded container logs, and in-container auto-update disabled.
+
+Tests do not use real credentials or the network:
+
+```sh
+python3 -m unittest discover -s tests -p 'test_*.py' -v
+bash -n deploy/debian12/install.sh deploy/debian12/install-docker.sh
+```
+
+### HTTP 426 `upgrade_required` / unofficial-client rejection
+
+FreePi's upstream checks the `x-client-version` header on inference calls. A tool
+that calls `https://api.freepi.ai/v1/chat/completions` directly without the CLI's
+compatibility headers receives HTTP 426 (`upgrade_required`) with an
+"unofficial Freepi client" message. The upstream bridge already reads the live
+latest version from `/client-version` (fallback `0.6.28`) and adds
+`x-client-version`, `x-session-id`, and `x-turn-id` when it calls upstream; tested
+`v0.2.6` completed both non-streaming and streaming requests. This fork also
+refreshes `/client-version` and retries the same completion once when upstream
+returns 426 `upgrade_required`, covering a stale 60-second version cache; the
+behavior has a dedicated Rust regression test.
+
+If you encounter 426:
+
+1. Point the client at the local bridge (`http://127.0.0.1:<PORT>/v1`) with
+   `BRIDGE_API_KEY`; do not send the FreePi JWT or raw upstream URL from your tool.
+2. Confirm `curl -fsS http://127.0.0.1:<PORT>/health`. The patched bridge retries
+   once after refreshing its cached client version; if 426 persists, restart the
+   container, update/rebuild it, and ensure the system clock is correct.
+3. For a direct non-bridge integration, use the official API-key path described
+   by the upstream error: obtain a key in the FreePi dashboard and use
+   `https://inference.freepi.ai/api/v1`. That key is different from the CLI JWT
+   consumed by this bridge.

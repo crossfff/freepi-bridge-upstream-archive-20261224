@@ -4,7 +4,9 @@ services:
     container_name: freepi-bridge
     restart: unless-stopped
     ports:
-      - "${PORT:-8787}:7860"
+      - "127.0.0.1:${PORT:-8787}:7860"
+    volumes:
+      - ./data:/home/bridge/.freepi-bridge
     environment:
       - FREEPI_TOKEN=${FREEPI_TOKEN:-}
       - BRIDGE_API_KEY=${BRIDGE_API_KEY:-}
@@ -12,4 +14,10 @@ services:
       - FREEPI_AUTO_AD=${FREEPI_AUTO_AD:-1}
       - FREEPI_BRIDGE_INSECURE=${FREEPI_BRIDGE_INSECURE:-0}
       - FREEPI_AD_REFRESH_SECS=${FREEPI_AD_REFRESH_SECS:-600}
+      - FREEPI_AUTO_UPDATE=${FREEPI_AUTO_UPDATE:-off}
       - TZ=${TZ:-}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
